@@ -10,7 +10,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated
 
-import aiohttp
 import typer
 from pydantic import ValidationError
 from rich.console import Console
@@ -331,8 +330,16 @@ async def _select_recording(server: MediaServer, object_id: str | None) -> Recor
     # Enter selected folders until a recording is selected
     container_id = '0'
     while True:
-        with console.status('Fetching listing...'):
-            objects = await server.browse_all(container_id)
+        try:
+            with console.status('Fetching listing...'):
+                objects = await server.browse_all(container_id)
+        except DLNAError as ex:
+            # A recorder may refuse to list a protected folder until the PC is authorized
+            console.print(f'[yellow]Could not list this folder: {ex}[/yellow]')
+            if container_id == '0':
+                raise typer.Exit(1) from ex
+            container_id = '0'
+            continue
         if len(objects) == 0:
             console.print('[yellow]This folder is empty.[/yellow]')
             container_id = '0'
@@ -732,7 +739,7 @@ def main_options(
 
 @app.command()
 def discover(
-    timeout: Annotated[float, typer.Option(help='Seconds to wait for discovery responses')] = 3.0,
+    timeout: Annotated[float, typer.Option(help='Seconds to wait for discovery responses and announcements')] = 3.0,
     verbose: VerboseOption = False,
 ) -> None:
     """Find and list recorders (DLNA media servers) on your home network."""
@@ -1006,10 +1013,13 @@ def resume(
 def tui(
     output_dir: Annotated[
         Path | None,
-        typer.Argument(help='Directory for recordings saved by Move (defaults to the current directory)'),
+        typer.Argument(help='Directory for saved recordings (defaults to the current directory)'),
     ] = None,
 ) -> None:
-    """Browse recorders and move several recordings in an interactive terminal interface."""
+    """
+    Browse recorders and queue recordings for Move.
+    If a Move is refused at the start, you can save an original-quality stream when available.
+    """
 
     directory = (output_dir if output_dir is not None else Path.cwd()).expanduser()
     if directory.is_dir() is False:
@@ -1249,13 +1259,12 @@ def dump(
     _setup_logging(verbose)
 
     async def main() -> None:
-        async with aiohttp.ClientSession() as http_session:
-            dlna = DLNAClient(http_session=http_session)
+        async with DLNAClient() as dlna:
             media_server = await _select_server(dlna, server)
             files = await dump_media_server(
                 media_server,
                 output_directory,
-                http_session=http_session,
+                http_session=dlna.http_session,
                 max_recordings=max_recordings,
                 should_mask=should_mask,
             )

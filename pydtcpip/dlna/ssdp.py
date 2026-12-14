@@ -4,8 +4,10 @@ import asyncio
 import errno
 import logging
 import socket
+import sys
 import time
-from collections.abc import Callable
+from collections.abc import AsyncGenerator, Callable
+from contextlib import asynccontextmanager
 from ipaddress import IPv4Address
 from urllib.parse import urlsplit
 
@@ -18,6 +20,7 @@ _LOGGER = logging.getLogger(__name__)
 SSDP_ADDRESS = '239.255.255.250'
 SSDP_PORT = 1900
 MEDIA_SERVER_DEVICE_TYPE = 'urn:schemas-upnp-org:device:MediaServer:1'
+_LINUX_IP_MULTICAST_ALL = 49
 
 
 def _ipv4_interfaces() -> list[str]:
@@ -84,7 +87,9 @@ def _join_multicast_group(sock: socket.socket, interface: str) -> bool:
         )
     except OSError as ex:
         # Multiple addresses on one NIC share a multicast membership on Linux
-        ## An interface that cannot join the group must not prevent advertising on the remaining ones
+        if ex.errno == errno.EADDRINUSE:
+            return True
+        # An unusable interface must not prevent receiving multicast on the remaining ones
         _LOGGER.warning(
             f'Skipping the network interface {interface} because it cannot join the multicast group ({ex}).'
         )
@@ -93,7 +98,7 @@ def _join_multicast_group(sock: socket.socket, interface: str) -> bool:
 
 
 class SSDPResponse(BaseModel):
-    """Description location and identifiers for a device responding to M-SEARCH."""
+    """Description location and identifiers from an SSDP response or advertisement."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -127,19 +132,49 @@ def parse_ssdp_message(data: bytes) -> tuple[str, dict[str, str]]:
 
 
 class _SearchProtocol(asyncio.DatagramProtocol):
-    def __init__(self, on_response: Callable[[SSDPResponse], None]) -> None:
+    def __init__(self, on_response: Callable[[SSDPResponse], None], *, advertisement_target: str | None = None) -> None:
+        """
+        Set the handler for responses or advertisements on this socket.
+
+        Args:
+            on_response (Callable[[SSDPResponse], None]): Handler for each matching datagram
+            advertisement_target (str | None): Notification type to listen for (None accepts search responses)
+        """
+
         self._on_response = on_response
+        self._advertisement_target = advertisement_target
+        self.closed = asyncio.Event()
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        """
+        Signal that the transport has finished closing its socket.
+
+        Args:
+            exc (Exception | None): Transport failure, if any
+        """
+
+        self.closed.set()
 
     def datagram_received(self, data: bytes, addr: tuple[str | int, ...]) -> None:
         start_line, headers = parse_ssdp_message(data)
-        # M-SEARCH responses start with `HTTP/1.1 200 OK` and carry the device description URL in LOCATION
-        if start_line.startswith('HTTP/1.1 200') is False or 'LOCATION' not in headers:
+        location = headers.get('LOCATION')
+        if not location:
             return
+        if self._advertisement_target is None:
+            if start_line.startswith('HTTP/1.1 200') is False:
+                return
+            target = headers.get('ST', '')
+        else:
+            if start_line != 'NOTIFY * HTTP/1.1' or headers.get('NTS') != 'ssdp:alive':
+                return
+            target = headers.get('NT', '')
+            if target != self._advertisement_target:
+                return
         self._on_response(
             SSDPResponse(
-                location=headers['LOCATION'],
+                location=location,
                 usn=headers.get('USN', ''),
-                search_target=headers.get('ST', ''),
+                search_target=target,
                 server=headers.get('SERVER'),
                 sender_address=str(addr[0]),
                 headers=headers,
@@ -175,7 +210,7 @@ async def search(
     # Responses arrive by unicast at the port that sent M-SEARCH
     ## Connection tracking cannot associate them with the multicast request, so restrictive firewalls drop them
     interfaces = _ipv4_interfaces() if interface in (None, '0.0.0.0') else [interface]
-    transports: list[asyncio.DatagramTransport] = []
+    endpoints: list[tuple[asyncio.DatagramTransport, _SearchProtocol]] = []
     unavailable_error: OSError | None = None
     try:
         for address in interfaces:
@@ -194,7 +229,7 @@ async def search(
                         'using an OS-assigned port (the firewall may drop responses).'
                     )
                     sock.bind((address, 0))
-                transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(
+                transport, protocol = await asyncio.get_running_loop().create_datagram_endpoint(
                     lambda: _SearchProtocol(on_response), sock=sock
                 )
             except OSError as ex:
@@ -208,9 +243,9 @@ async def search(
             except BaseException:
                 sock.close()
                 raise
-            transports.append(transport)
+            endpoints.append((transport, protocol))
         # Surface the address error when automatic discovery has no usable network
-        if len(transports) == 0:
+        if len(endpoints) == 0:
             if unavailable_error is not None:
                 raise unavailable_error
             raise OSError(errno.EADDRNOTAVAIL, 'No IPv4 interface is available for SSDP discovery.')
@@ -224,16 +259,65 @@ async def search(
             f'ST: {search_target}\r\n'
             '\r\n'
         ).encode()
-        for transport in transports:
+        for transport, _ in endpoints:
             transport.sendto(message, (SSDP_ADDRESS, SSDP_PORT))
         await asyncio.sleep(min(0.5, timeout / 4))
-        for transport in transports:
+        for transport, _ in endpoints:
             transport.sendto(message, (SSDP_ADDRESS, SSDP_PORT))
         await asyncio.sleep(timeout)
     finally:
-        for transport in transports:
+        for transport, _ in endpoints:
             transport.close()
+        # A subsequent announcement listener may need the same port
+        await asyncio.gather(*(protocol.closed.wait() for _, protocol in endpoints))
     return list(responses.values())
+
+
+@asynccontextmanager
+async def listen_for_advertisements(
+    on_advertisement: Callable[[SSDPResponse], None],
+    *,
+    interface: str | None = None,
+) -> AsyncGenerator[bool]:
+    """
+    Observe availability announcements for DLNA media servers while the context is open.
+
+    Args:
+        on_advertisement (Callable[[SSDPResponse], None]): Handler for matching announcements
+        interface (str | None): Local IPv4 address (None listens on every IPv4 network)
+
+    Yields:
+        bool: Whether the announcement socket is ready
+    """
+
+    interfaces = _ipv4_interfaces() if interface in (None, '0.0.0.0') else [interface]
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+    endpoint: tuple[asyncio.DatagramTransport, _SearchProtocol] | None = None
+    try:
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if hasattr(socket, 'SO_REUSEPORT') is True:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            if sys.platform == 'linux':
+                # Keep --interface scoped to this socket's memberships when other UPnP software is running
+                sock.setsockopt(socket.IPPROTO_IP, _LINUX_IP_MULTICAST_ALL, 0)
+            sock.bind(('', SSDP_PORT))
+            joined_interfaces = [address for address in interfaces if _join_multicast_group(sock, address)]
+            if joined_interfaces:
+                endpoint = await asyncio.get_running_loop().create_datagram_endpoint(
+                    lambda: _SearchProtocol(on_advertisement, advertisement_target=MEDIA_SERVER_DEVICE_TYPE),
+                    sock=sock,
+                )
+        except OSError as ex:
+            _LOGGER.debug(f'Cannot listen for SSDP announcements ({ex}).')
+        yield endpoint is not None
+    finally:
+        if endpoint is None:
+            sock.close()
+        else:
+            transport, protocol = endpoint
+            transport.close()
+            await protocol.closed.wait()
 
 
 class _AdvertiserProtocol(asyncio.DatagramProtocol):

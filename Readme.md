@@ -22,6 +22,8 @@ pydtcpip is a foundation library for recovering broadcast recordings from aging 
 
 - [Main features](#main-features)
 - [Supported devices](#supported-devices)
+  - [Model-specific notes](#model-specific-notes)
+  - [Family profiles](#family-profiles)
 - [Installation](#installation)
 - [Using the reference CLI implementation](#using-the-reference-cli-implementation)
   - [1. Preparing credentials](#1-preparing-credentials)
@@ -57,7 +59,7 @@ pydtcpip is a foundation library for recovering broadcast recordings from aging 
 - **Interactive interface combining discovery, program information and Move transfers**: The functions of `discover`, `info`, `move` and `resume` on one screen, showing recorders, folders, program information, qualities, sizes and copy counts side by side and moving several selected recordings in sequence (`tui`)
 - **Streaming reception without consuming the copy count**: Data delivery with backpressure control through asynchronous callbacks, and transfer to FFplay or similar tools through standard output (`stream`)
 - **Listening for incoming dubbing transfers as a DTCP-IP-compatible NAS**: Reception of recordings and program information from TVs and recorders that have no streaming functionality and only support push dubbing started from the device's own menu (送り出しダビング) (`receive`)
-- **Diagnostic data export**: Export of protocol responses from unsupported models with identifying information and program titles masked for issue reports (`dump --mask-private`)
+- **Diagnostic data export**: Export of protocol responses from unsupported models with identifying information and program titles masked for troubleshooting and pull requests (`dump --mask-private`)
 
 Transfers select the main recording in its stored quality, using `DLNA.ORG_CI` and family-specific metadata to distinguish it from converted and mobile versions. An AVC or nasne three-times recording is transferred in that recorded format; original quality does not require DR mode. Dedicated Move resources are preferred for dubbing and excluded from streaming selection, including explicit selection with `--resource`.
 
@@ -70,28 +72,82 @@ To select a resource explicitly, pass its number from `info` as `--resource N` t
 **The table distinguishes discovery and metadata retrieval from successful media transfers.**  
 “Verified” denotes maintainer testing; “Reported” denotes community testing linked from the model name. “Unverified” means that no successful test of that operation has been recorded, rather than that the device is incompatible.
 
-Models are grouped in the order nasne, REGZA TVs, REGZA Blu-ray recorders, Panasonic, Sony, and Sharp, with older models first within each group; Sony and Buffalo nasne models are grouped together as one series.
+Models are grouped by device family, with older models first within each group. Sony and Buffalo nasne models are grouped together as one series.
 
 | Model / report | Discovery | Recording listings | Streaming (non-Move) | Move | Push dubbing reception |
 | --- | --- | --- | --- | --- | --- |
-| [Sony nasne CECH-ZNR1J](https://github.com/tsukumijima/pydtcpip/issues/3) | Reported | Reported | Unverified | Unverified | Not supported |
-| [Buffalo nasne NS-N100](https://github.com/tsukumijima/pydtcpip/issues/4) | Reported (see below) | Reported | Unverified | Unverified | Not supported |
+| [Sony nasne CECH-ZNR1J](https://github.com/tsukumijima/pydtcpip/issues/21) | Reported | Reported | Reported | [Reported](https://github.com/tsukumijima/pydtcpip/pull/25) | Not supported |
+| [Sony nasne CECH-ZNR2J](https://github.com/tsukumijima/pydtcpip/issues/34) | Unverified | Reported | Reported | [Reported](https://github.com/tsukumijima/pydtcpip/issues/34#issuecomment-7191012829) | Unverified |
+| [Sony nasne (model unspecified)](https://github.com/tsukumijima/pydtcpip/issues/16) | Reported (API) | Reported (API) | Reported (DR and 3x, API) | [Reported](https://github.com/tsukumijima/pydtcpip/issues/16#issuecomment-6994279457) | Unverified |
+| [Buffalo nasne NS-N100](https://github.com/tsukumijima/pydtcpip/issues/4) | Reported ([see note](#model-specific-notes)) | Reported | Unverified | Unverified | Not supported |
+| [Toshiba REGZA 42ZG1](https://github.com/tsukumijima/pydtcpip/issues/22) | Not detected | Unverified | Unverified | Unverified | Reported |
+| [Toshiba REGZA 50Z740XS](https://github.com/tsukumijima/pydtcpip/issues/34) | Unverified | Reported | Reported (including time-shift recordings) | [Reported directly from time-shift recordings](https://github.com/tsukumijima/pydtcpip/issues/34#issuecomment-7191012829) | Unverified |
 | Toshiba REGZA 43Z570L | Verified | Verified | Verified | Refused to start | Verified |
-| [Toshiba REGZA 43M550M](https://github.com/tsukumijima/pydtcpip/issues/8) | Reported | Reported | Unverified | Unverified | Unverified |
+| [Toshiba REGZA 43M550M](https://github.com/tsukumijima/pydtcpip/issues/8) | Reported | Reported | [Authentication and start of reception reported](https://github.com/tsukumijima/pydtcpip/issues/8#issuecomment-7187026479) | Unverified | Unverified |
+| [Toshiba RD-BR600](https://github.com/tsukumijima/pydtcpip/issues/31) | Unverified (direct URL used) | Reported | Reported (full recording, API) | Unverified | Unverified |
 | Toshiba DBR-Z620 | Verified | Verified | Verified | Verified | Verified |
+| [Toshiba REGZA DBR-4KZ200](https://github.com/tsukumijima/pydtcpip/issues/19) | Reported | Reported (including time-shift recordings) | Unverified | Unverified | Unverified |
+| [Toshiba REGZA DBR-M4010](https://github.com/tsukumijima/pydtcpip/issues/34) | Unverified | Reported | Reported (including time-shift recordings) | [Reported](https://github.com/tsukumijima/pydtcpip/issues/34#issuecomment-7191012829) (save time-shift recordings to USB HDD first) | Unverified |
+| [Panasonic TZ-WR500P](https://github.com/tsukumijima/pydtcpip/issues/33) | Reported | Reported | Full recording saved | Media request refused (HTTP 503) | Unverified |
+| [Panasonic VIERA TH-65LX950](https://github.com/tsukumijima/pydtcpip/issues/14#issuecomment-7005316755) | Reported | Reported | Reported | Refused to start | Reported |
+| [Panasonic VIERA TV-43W90B](https://github.com/tsukumijima/pydtcpip/issues/32) | Reported | Reported | Full recording saved in standby | Refused to start | Unverified |
 | [Panasonic DMR-BXT3000](https://github.com/tsukumijima/pydtcpip/issues/7) | Reported | Reported | Unverified | Unverified | Unverified |
 | [Panasonic DMR-BRX/BCX2060](https://github.com/tsukumijima/pydtcpip/issues/6) | Reported | Reported | [Full recording saved](https://github.com/tsukumijima/pydtcpip/issues/11) | Unverified | Unverified |
+| [Panasonic DMR-BRW1060](https://github.com/tsukumijima/pydtcpip/issues/20) | Reported | Reported ([see note](#model-specific-notes)) | [Full recording saved](https://github.com/tsukumijima/pydtcpip/issues/20#issuecomment-7157451142) | [Reported](https://github.com/tsukumijima/pydtcpip/issues/20#issuecomment-7157451142) | Unverified |
 | [Panasonic DMR-2W101](https://github.com/tsukumijima/pydtcpip/issues/11) | External script only | Reported (API) | Full recording saved | Unverified | Unverified |
+| [Panasonic DIGA DMR-2W202](https://github.com/tsukumijima/pydtcpip/pull/37) | Reported | Reported ([see note](#model-specific-notes)) | Reported | Reported | Unverified |
+| [Panasonic DIGA DMR-4SE102](https://github.com/tsukumijima/pydtcpip/issues/26) | Reported | Reported | Unverified (4K advertises DTCP2) | Unverified | Unverified |
+| [Panasonic DIGA DMR-4TS204](https://github.com/tsukumijima/pydtcpip/issues/27) | Reported | Reported | Reported | Reported (including final Move) | Unverified |
+| [Panasonic DIGA DMR-4TS204S](https://github.com/tsukumijima/pydtcpip/issues/15) | Reported | Reported | Reported | Reported | Unverified |
 | [Sony BDZ-ZW1500](https://github.com/tsukumijima/pydtcpip/issues/2) | Reported | Reported | Reported (10 seconds) | Unverified | Unverified |
 | [Sony BDZ-FBT2200](https://github.com/tsukumijima/pydtcpip/issues/12) | Unverified | Reported (API) | Reported | Unverified | Unverified |
 | [Sony PC TV Plus](https://github.com/tsukumijima/pydtcpip/issues/13) | Unverified | Reported with fresh connections | Reported (full recordings, API) | Unverified | Unverified |
 | [Sharp AQUOS BD-W2700](https://github.com/tsukumijima/pydtcpip/issues/1) | Reported | Reported | Unverified | Unverified | Unverified |
+| [Synology DS1520+ / sMedio DTCP Move](https://github.com/tsukumijima/pydtcpip/issues/28) | Reported | Reported | [Reported](https://github.com/tsukumijima/pydtcpip/pull/29) (select a recording to use its metadata) | Unverified | Unverified |
 
-If discovery fails on Windows, select your PC's LAN address with `--interface`. For a Buffalo nasne that stops appearing in discovery, connect directly with `--server` and its device description URL.
+If discovery fails on Windows, select your PC's LAN address with `--interface`.
 
-For the REGZA 43Z570L, run `receive` and start dubbing from the TV. In testing, the TV refused to start a Move initiated from the PC.
+### Model-specific notes
 
-For nasne, use client-initiated transfers rather than `receive`: its documented controls do not provide a way to send recordings to pydtcpip. The [nasne HOME migration feature](https://www.buffalo.jp/s3/guide/ns-n100/04/ja/recorder/dubbing.html) is started from the destination nasne.
+- **Sony and Buffalo nasne**
+  - Start transfers from the PC.  
+    The [nasne HOME migration feature](https://www.buffalo.jp/s3/guide/ns-n100/04/ja/recorder/dubbing.html) requires the destination nasne to start the transfer.
+  - For GET Move from a Sony nasne, select the recorder from the device list or specify its description URL with `--server`.
+    If a Python application calls `DTCPClient.move()` directly, pass `reconnect_without_authentication=True` for this source.
+- **Buffalo nasne NS-N100**
+  - If the nasne stops answering discovery requests, run `pydtcpip discover --timeout 35` to give its periodic announcements time to arrive.  
+    The TUI listens for these announcements in the background and lists the initial search results as soon as they are ready.
+  - If the nasne disappears from discovery even with the correct `--interface`, it may still be reachable by its device description URL.  
+    Pass the URL to `info --server`.  
+    In the TUI, press `+` and enter the URL.  
+    See the reports for [Windows](https://github.com/tsukumijima/pydtcpip/issues/4#issuecomment-6960981018) and [macOS](https://github.com/tsukumijima/pydtcpip/issues/17).
+  - Copy-controlled recordings received through nasne HOME migration have only the final Move available.  
+    pydtcpip displays `Copies remaining: 0` for these recordings because the count excludes that final Move.  
+    A successful final Move deletes the recording from the source nasne.
+- **REGZA TVs**
+  - For the 43Z570L, run `receive` on the PC and start dubbing from the TV.  
+    In testing, the TV refused to start a Move initiated from the PC.
+  - Other REGZA TV models may also support only dubbing initiated from the TV.
+  - For dubbing from the 50Z740XS's own menu, the [manual (p. 147)](https://cs.regza.com/document/manual/100016_07r0.pdf#page=147) directs users to save a time-shift recording to a normal recording drive first.
+- **Panasonic VIERA TV-43W90B**
+  - If media requests return HTTP 503 while the TV is on, try streaming in standby.  
+    The TV's recording list remained available in both states, and 4K recordings were absent from the network listing.
+- **Panasonic DMR-BRW1060**
+  - Protected folders can return UPnP error 720 even with home streaming enabled and the PC allowed on the recorder.  
+    If this occurs, `dump` records the response and continues with other folders. The recording list can be accessed without DTCP-IP credentials when the recorder allows it.
+- **Panasonic DIGA DMR-2W202**
+  - Live tuner channels and separately stored mobile versions appear beside recordings. A mobile version advertises only a 640x360 resource and is not selected by default; pass `--resource 1` to transfer it explicitly.
+- **Panasonic DIGA DMR-4TS204**
+  - 4K originals use DTCP2. The advertised 2K conversions returned HTTP 503 in the [streaming tests](https://github.com/tsukumijima/pydtcpip/issues/27#issuecomment-7071794483).
+- **Panasonic DIGA DMR-4TS204S**
+  - If `info` lists only converted resources for a recording, choose a resource number from that list.  
+    Pass it to `stream` or `move` as `--resource N` for the same recording.
+- **Sony PC TV Plus**
+  - `DLNAClient()` opens a fresh TCP connection for each SOAP request.  
+    A caller-supplied `aiohttp.ClientSession` keeps its own connector settings.  
+    Set `aiohttp.TCPConnector(force_close=True)` on that session for PC TV Plus.
+
+### Family profiles
 
 Details of the implemented specification scope and design principles are summarized in [Implemented specifications and design principles](#implemented-specifications-and-design-principles) later in this document.
 
@@ -124,7 +180,7 @@ All profiles retain standard recording metadata, media resource attributes and d
 > For this reason, models not listed above may work as they are, or they may require additional support.
 > 
 > pydtcpip isolates these device-dependent behaviors in library modules called "profiles" so that issues specific to a particular recording device can be addressed easily without affecting other recording devices.  
-> **If pydtcpip does not work with your TV or recorder, please share information as described in [Device-specific behavior and contributing to compatibility](#device-specific-behavior-and-contributing-to-compatibility) below.**
+> **If pydtcpip does not work with your TV or recorder, please see [Device-specific behavior and contributing to compatibility](#device-specific-behavior-and-contributing-to-compatibility) below to fix device support on your hardware and submit a pull request.**
 
 ## Installation
 
@@ -284,6 +340,8 @@ If the transfer is interrupted before finalization is requested, the Move is can
 
 ### 4. Browsing recorders and moving recordings interactively
 
+<img width="100%" alt="pydtcpip tui screenshot" src="https://github.com/user-attachments/assets/170f6577-f90b-4c82-828d-963b9159afff" /><br>
+
 **The `tui` subcommand provides the functions of `discover`, `info`, `move` and `resume` together in an interactive interface.**  
 Recorders found on the network appear on the left, the folders and recordings of the selected recorder in the middle, and details of the highlighted recording on the right.  
 For streaming to a player, receiving push dubbing or exporting diagnostics, use `stream`, `receive` or `dump` directly.
@@ -421,7 +479,9 @@ $ pydtcpip stream --server http://192.0.2.20:5000/description.xml --id RECORDING
 
 ### 8. Firewall and network settings
 
-Unicast discovery responses use UDP port 57000, while listening for incoming dubbing transfers uses UDP port 1900 and TCP port 57000.  
+Unicast discovery responses use UDP port 57000.  
+Device announcements and incoming dubbing discovery use UDP port 1900.  
+Incoming dubbing transfers use TCP port 57000.  
 If your firewall is enabled, allow incoming traffic from your home network (adjust the address range to match your home environment).
 
 The following command is an example of allowing listening on port 57000 in an environment with UFW enabled.
@@ -436,6 +496,7 @@ $ sudo ufw allow from 192.0.2.0/24 to any port 57000
 > [!TIP]  
 > By default, discovery runs simultaneously on each IPv4 network, even when wired LAN and Wi-Fi are both in use. To limit discovery to a particular network, you can specify the PC's IPv4 address with the `--interface` option as shown below.  
 > You can change the discovery port with `--search-port` before the subcommand (`0` lets the OS assign a port automatically).
+> Use a response port other than UDP 1900 if you want the `discover` command to listen for announcements as well.
 >
 > ```bash
 > $ pydtcpip --interface 192.0.2.10 discover
@@ -555,7 +616,7 @@ Metadata sidecars contain no authentication keys or Move resume secrets. They do
 As described above, **at the DLNA / UPnP layer, conventions differ by manufacturer and device not only in how the remaining Dubbing 10 copy count is represented, but also in proprietary SOAP actions, extension headers, the placement of namespace declarations, and even the meaning of HTTP status codes when a client is not registered.**
 
 **For this reason, reliable operation across all TVs and recorders requires validation based on responses from real devices and expansion of device profiles.**  
-If you use an unverified model, please help by providing device responses through the `dump` command.  
+If you use an unverified model, use the `dump` command to capture its responses when troubleshooting or implementing a profile fix.  
 The following command can export device descriptions, service definitions, recording listings, and video HEAD responses without requiring credentials or consuming the copy count.
 
 ```bash
@@ -588,10 +649,28 @@ Check the output for unmasked information before sharing it.
 ```
 
 > [!NOTE]  
-> When submitting an operation report in an [issue](https://github.com/tsukumijima/pydtcpip/issues), please attach logs exported with `--mask-private`.  
+> When sharing exported device responses publicly (such as alongside a pull request or operation log), always export them with `--mask-private`.  
 > The `--mask-private` option retains known technical attributes and unknown integers from 0 to 999 without leading zeros, which can help identify undocumented counters and status values. Fields named as identifiers, credentials, personal data, or dates are excluded from this integer exception. Program titles, broadcast dates and times, and user-assigned device names are masked; recording IDs and resource URL references receive consistent aliases, while UDNs, IP addresses, and MAC addresses are replaced with documentation values.  
 > Retaining unknown short integers is a diagnostic compromise and does not guarantee anonymity.  
 > Before publishing, please check the contents for any unmasked information as a precaution.
+
+> [!IMPORTANT]  
+> **Please fix unsupported devices on your side and send a pull request, rather than only opening an issue.**  
+> I have received far more compatibility reports and "this does not work on my recorder" issues than expected.  
+> It is difficult for me to spare more time on this project.  
+> Honestly, guessing causes from reports alone for hardware I do not own is difficult because device-specific quirks are involved (and I cannot verify fixes unless you test them anyway).  
+> Operation logs themselves are somewhat useful, but issues kept piling up faster than expected and got noisy, so I have turned off issue notifications.
+> 
+> Many compatibility reports already appear to be written with users' own LLM agents, which is completely fine.  
+> **If you are going to report an incompatibility, please have your LLM agent go as far as fixing it on your device and submit a pull request from the start.**  
+> Doing so prevents issues from multiplying endlessly and gives me hardware-verified code without extra effort on my end.
+> 
+> Anticipating this, **pydtcpip isolates device-specific behavior into independent profiles per manufacturer and model, so changes can be merged quickly unless they modify core behavior across the codebase.**  
+> Even when core behavior needs adjustment for a specific model, it can be implemented as a device-specific hook.  
+> As long as your change does not break other models and works on your actual device, I will merge it promptly, **so please use your agent and send a PR rather than just dropping an issue.**
+> 
+> This project was originally vibe-coded (though intended to be robust), and working across many environments matters above all else, so I am actively accepting PRs here.  
+> In short, **having an LLM write even more code myself for hardware I do not own is too much work, so please fix your model locally and bring your contributions together.**
 
 ## Research material
 

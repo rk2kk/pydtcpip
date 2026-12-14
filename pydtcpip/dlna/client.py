@@ -3,7 +3,8 @@
 import asyncio
 import logging
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
+from contextlib import AsyncExitStack
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from types import TracebackType
@@ -13,13 +14,13 @@ from urllib.parse import urljoin
 import aiohttp
 from pydantic import BaseModel, ConfigDict
 
+from pydtcpip.dlna import ssdp
 from pydtcpip.dlna.description import DeviceDescription, ServiceInfo, parse_device_description
 from pydtcpip.dlna.didl import parse_didl
 from pydtcpip.dlna.extensions import MetadataExtension, create_extension
 from pydtcpip.dlna.profiles import Profile, select_profile
 from pydtcpip.dlna.scpd import ServiceDescription, parse_service_description
 from pydtcpip.dlna.soap import SOAPResult, call_action
-from pydtcpip.dlna.ssdp import MEDIA_SERVER_DEVICE_TYPE, search
 from pydtcpip.errors import DLNAError, UnsupportedActionError
 from pydtcpip.models import ChapterList, Container, MetadataQuery, MetadataResponse, Recording, RecordingMetadata
 
@@ -51,7 +52,14 @@ class MediaServer:
     A profile selected from its device description interprets family-specific behavior.
     """
 
-    def __init__(self, description: DeviceDescription, *, http_session: aiohttp.ClientSession, timeout: float) -> None:
+    def __init__(
+        self,
+        description: DeviceDescription,
+        *,
+        http_session: aiohttp.ClientSession,
+        timeout: float,
+        manages_soap_connections: bool = False,
+    ) -> None:
         """
         Configure the device description and HTTP session.
 
@@ -59,12 +67,14 @@ class MediaServer:
             description (DeviceDescription): Media server device description
             http_session (aiohttp.ClientSession): HTTP session shared with DLNAClient
             timeout (float): Response timeout in seconds
+            manages_soap_connections (bool): Apply the profile's connection policy to a library-owned session
         """
 
         self.description = description
         self.profile: Profile = select_profile(description)
         self._http_session = http_session
         self._timeout = timeout
+        self._manages_soap_connections = manages_soap_connections
         self.extension: MetadataExtension = create_extension(self)
         self._service_descriptions: dict[str, ServiceDescription] = {}
         self._metadata_responses: ContextVar[list[MetadataResponse] | None] = ContextVar(
@@ -324,16 +334,27 @@ class MediaServer:
 
         responses = self._metadata_responses.get()
         try:
-            return await call_action(
-                self._http_session,
-                service.control_url,
-                service.service_type,
-                action,
-                arguments,
-                timeout=self._timeout,
-                extra_headers=self.profile.resolve_soap_headers() | (extra_headers or {}),
-                on_response=responses.append if responses is not None else None,
-            )
+            async with AsyncExitStack() as stack:
+                session = self._http_session
+                if self.profile.allows_soap_connection_reuse() is False:
+                    extra_headers = {'Connection': 'close'} | (extra_headers or {})
+                    # A borrowed session controls its own connector, including any custom routing or middleware
+                    if self._manages_soap_connections and session.closed is False:
+                        session = await stack.enter_async_context(
+                            aiohttp.ClientSession(
+                                connector=aiohttp.TCPConnector(force_close=True), cookie_jar=session.cookie_jar
+                            )
+                        )
+                return await call_action(
+                    session,
+                    service.control_url,
+                    service.service_type,
+                    action,
+                    arguments,
+                    timeout=self._timeout,
+                    extra_headers=extra_headers,
+                    on_response=responses.append if responses is not None else None,
+                )
         except DLNAError as ex:
             raise self.interpret_http_error(ex, service.control_url) from ex
 
@@ -376,10 +397,13 @@ class MediaServer:
 
         if error.http_status is None:
             return error
-        interpreted = self.profile.resolve_http_status()(error.http_status, url)
+        interpreted = self.profile.resolve_http_status()(error.http_status, url, error.upnp_error_code)
         if isinstance(interpreted, DLNAError):
             return type(interpreted)(
-                str(interpreted), http_status=error.http_status, diagnostic_headers=error.diagnostic_headers
+                str(interpreted),
+                http_status=error.http_status,
+                upnp_error_code=error.upnp_error_code,
+                diagnostic_headers=error.diagnostic_headers,
             )
         return error
 
@@ -428,6 +452,7 @@ class DLNAClient:
     def __init__(self, *, timeout: float = 10.0, http_session: aiohttp.ClientSession | None = None) -> None:
         """
         Configure communication.
+        A caller-supplied session retains its connector settings. Use a force-closing connector with PC TV Plus.
 
         Args:
             timeout (float): Device response timeout in seconds
@@ -456,41 +481,137 @@ class DLNAClient:
             await self._http_session.close()
             self._http_session = None
 
-    async def discover(self, *, timeout: float = 3.0, interface: str | None = None, port: int = 0) -> list[MediaServer]:
+    @property
+    def http_session(self) -> aiohttp.ClientSession:
+        """
+        Return the shared session for HTTP requests to discovered devices.
+
+        Returns:
+            aiohttp.ClientSession: Session belonging to this client or supplied by the caller
+        """
+
+        if self._http_session is None:
+            self._http_session = aiohttp.ClientSession()
+        return self._http_session
+
+    async def discover(
+        self,
+        *,
+        timeout: float = 3.0,
+        interface: str | None = None,
+        port: int = 0,
+        include_announcements: bool = True,
+    ) -> list[MediaServer]:
         """
         Discover media servers using SSDP and return those whose descriptions were retrieved.
 
         Args:
-            timeout (float): Seconds to wait for discovery responses
+            timeout (float): Seconds to wait for discovery responses and announcements
             interface (str | None): Local IPv4 address for discovery (None searches every IPv4 network)
             port (int): UDP response port (0 lets the OS choose)
+            include_announcements (bool): Also collect servers that announce themselves during discovery
 
         Returns:
             list[MediaServer]: Discovered media servers
         """
 
-        responses = await search(MEDIA_SERVER_DEVICE_TYPE, timeout=timeout, interface=interface, port=port)
+        announced: list[MediaServer] = []
+        listener = None
+        # An active search explicitly using UDP 1900 must keep that reply port
+        if include_announcements and port != ssdp.SSDP_PORT:
+            listener = asyncio.create_task(
+                self.listen_for_servers(on_server=announced.append, timeout=timeout, interface=interface)
+            )
+        try:
+            responses = await ssdp.search(timeout=timeout, interface=interface, port=port)
+            searched = await asyncio.gather(*(self._get_discovered_server(response.location) for response in responses))
+            if listener is not None and not any(searched) and not announced:
+                await listener
+        finally:
+            if listener is not None:
+                listener.cancel()
+                await asyncio.gather(listener, return_exceptions=True)
 
-        # Fetch descriptions concurrently and log and exclude devices that fail
-        results = await asyncio.gather(
-            *(self.get_server(response.location) for response in responses), return_exceptions=True
-        )
         servers: list[MediaServer] = []
         seen_udns: set[str] = set()
-        for response, result in zip(responses, results, strict=True):
-            if isinstance(result, BaseException):
-                if isinstance(result, DLNAError) is False:
-                    raise result
-                _LOGGER.warning(f'Could not fetch device description: {response.location}', exc_info=result)
+        for server in [*searched, *announced]:
+            if server is None:
                 continue
             # A multi-homed server may advertise a different URL on each network
             ## Deduplicate after fetching so an unreachable URL cannot hide a reachable one
-            udn = result.description.udn
+            udn = server.description.udn
             if udn and udn in seen_udns:
                 continue
             seen_udns.add(udn)
-            servers.append(result)
+            servers.append(server)
         return servers
+
+    async def listen_for_servers(
+        self,
+        *,
+        on_server: Callable[[MediaServer], None],
+        timeout: float,
+        interface: str | None = None,
+    ) -> None:
+        """
+        Resolve announcements independently and report each reachable server as soon as it is available.
+        Descriptions already being fetched can finish after the listening window closes.
+
+        Args:
+            on_server (Callable[[MediaServer], None]): Called for each resolved server
+            timeout (float): Seconds to listen for announcements
+            interface (str | None): Local IPv4 address (None listens on every IPv4 network)
+        """
+
+        seen_locations: set[str] = set()
+        async with asyncio.TaskGroup() as tasks:
+
+            async def resolve(location: str) -> None:
+                """
+                Report an announced server, or allow a later announcement to retry the location.
+
+                Args:
+                    location (str): Device description URL from the announcement
+                """
+
+                server = await self._get_discovered_server(location)
+                if server is None:
+                    seen_locations.remove(location)
+                else:
+                    on_server(server)
+
+            def receive(announcement: ssdp.SSDPResponse) -> None:
+                """
+                Fetch the announcement's description once per location.
+
+                Args:
+                    announcement (ssdp.SSDPResponse): Media server availability announcement
+                """
+
+                if announcement.location not in seen_locations:
+                    seen_locations.add(announcement.location)
+                    tasks.create_task(resolve(announcement.location))
+
+            async with ssdp.listen_for_advertisements(receive, interface=interface) as is_listening:
+                if is_listening:
+                    await asyncio.sleep(timeout)
+
+    async def _get_discovered_server(self, location: str) -> MediaServer | None:
+        """
+        Fetch a discovered description without hiding other devices if this one is unreachable.
+
+        Args:
+            location (str): Discovered device description URL
+
+        Returns:
+            MediaServer | None: Reachable server, or None if its description could not be loaded
+        """
+
+        try:
+            return await self.get_server(location)
+        except DLNAError as ex:
+            _LOGGER.warning(f'Could not fetch device description: {location}', exc_info=ex)
+            return None
 
     async def get_server(self, location: str) -> MediaServer:
         """
@@ -503,10 +624,9 @@ class DLNAClient:
             MediaServer: Media server
         """
 
-        if self._http_session is None:
-            self._http_session = aiohttp.ClientSession()
+        session = self.http_session
         try:
-            async with self._http_session.get(location, timeout=aiohttp.ClientTimeout(total=self._timeout)) as response:
+            async with session.get(location, timeout=aiohttp.ClientTimeout(total=self._timeout)) as response:
                 if response.status >= 400:
                     raise DLNAError(
                         f'Could not fetch device description (HTTP {response.status}): {location}',
@@ -516,5 +636,8 @@ class DLNAClient:
         except (aiohttp.ClientError, TimeoutError) as ex:
             raise DLNAError(f'Could not fetch device description ({ex}): {location}') from ex
         return MediaServer(
-            parse_device_description(location, raw_xml), http_session=self._http_session, timeout=self._timeout
+            parse_device_description(location, raw_xml),
+            http_session=session,
+            timeout=self._timeout,
+            manages_soap_connections=self._owns_http_session,
         )

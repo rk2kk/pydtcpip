@@ -1,6 +1,6 @@
 [project]
 name = "pydtcpip"
-version = "0.2.0"
+version = "1.0.3"
 description = "Unofficial Python implementation of DTCP-IP with DLNA/UPnP support, an async API, and a CLI for streaming and transferring recordings"
 readme = "Readme.md"
 license = "MIT"
@@ -45,6 +45,10 @@ dev = [
     "ruff>=0.17.4,<1.0.0",
     "taskipy>=1.14.1",
 ]
+
+[project.urls]
+Homepage = "https://github.com/tsukumijima/pydtcpip"
+Source = "https://github.com/tsukumijima/pydtcpip"
 
 [project.scripts]
 pydtcpip = "pydtcpip.__main__:app"

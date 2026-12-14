@@ -57,7 +57,7 @@ class Profile:
     # Read remaining copies from a recording's DIDL-Lite item
     read_remaining_copy_count: Callable[[ET.Element], ProtectionValue[int]] | None = None
     # Interpret an HTTP status as a family-specific exception (or return None)
-    interpret_http_status: Callable[[int, str], PyDTCPIPError | None] | None = None
+    interpret_http_status: Callable[[int, str, int | None], PyDTCPIPError | None] | None = None
     # Whether BrowseDirectChildren includes fields absent from BrowseMetadata
     has_listing_only_metadata: bool | None = None
     # New families remain unverified until their behavior has been tested with a device
@@ -77,23 +77,63 @@ class Profile:
     resource_elements: tuple[str, ...] | None = None
     # Expose recorder-provided display details without changing the original attributes
     read_resource_details: Callable[[Resource], Resource] | None = None
-    # Headers required by the family's SOAP server, without changing other HTTP clients
-    soap_headers: tuple[tuple[str, str], ...] | None = None
+    # Whether the family's SOAP server accepts requests on a reused TCP connection
+    reuse_soap_connections: bool | None = None
+    # Whether the source accepts Move control requests on a new connection without a second authentication exchange
+    move_reconnect_without_authentication: Callable[[DeviceDescription], bool] | None = None
+    # Seconds to wait after receiving a complete Move before requesting finalization
+    move_finalize_delay: Callable[[DeviceDescription], float] | None = None
 
-    def resolve_soap_headers(self) -> dict[str, str]:
+    def resolve_move_finalize_delay(self, description: DeviceDescription) -> float:
         """
-        Resolve SOAP request headers through the profile tree.
+        Resolve the wait before Move finalization for the source.
+
+        Args:
+            description (DeviceDescription): Source device description
 
         Returns:
-            dict[str, str]: Headers required by the nearest family, or an empty mapping
+            float: Seconds to wait after receipt before sending the finalize request (defaults to 0)
         """
 
         profile: Profile | None = self
         while profile is not None:
-            if profile.soap_headers is not None:
-                return dict(profile.soap_headers)
+            if profile.move_finalize_delay is not None:
+                return profile.move_finalize_delay(description)
             profile = profile.parent
-        return {}
+        return 0.0
+
+    def uses_move_reconnect_without_authentication(self, description: DeviceDescription) -> bool:
+        """
+        Resolve the Move reconnection policy for the source.
+
+        Args:
+            description (DeviceDescription): Source device description
+
+        Returns:
+            bool: Whether to omit authentication when reconnecting for this Move
+        """
+
+        profile: Profile | None = self
+        while profile is not None:
+            if profile.move_reconnect_without_authentication is not None:
+                return profile.move_reconnect_without_authentication(description)
+            profile = profile.parent
+        return False
+
+    def allows_soap_connection_reuse(self) -> bool:
+        """
+        Resolve the SOAP connection policy through the profile tree.
+
+        Returns:
+            bool: Whether to reuse connections for SOAP requests (defaults to True)
+        """
+
+        profile: Profile | None = self
+        while profile is not None:
+            if profile.reuse_soap_connections is not None:
+                return profile.reuse_soap_connections
+            profile = profile.parent
+        return True
 
     def resolve_resource_elements(self) -> tuple[str, ...]:
         """
@@ -336,12 +376,12 @@ class Profile:
             profile = profile.parent
         raise LookupError('The generic root profile has no read_remaining_copy_count function.')
 
-    def resolve_http_status(self) -> Callable[[int, str], PyDTCPIPError | None]:
+    def resolve_http_status(self) -> Callable[[int, str, int | None], PyDTCPIPError | None]:
         """
         Resolve the HTTP status interpreter through the parent chain.
 
         Returns:
-            Callable[[int, str], PyDTCPIPError | None]: Function defined by the nearest ancestor
+            Callable[[int, str, int | None], PyDTCPIPError | None]: Function defined by the nearest ancestor
         """
 
         profile: Profile | None = self
